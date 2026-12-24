@@ -24,8 +24,12 @@ Empty folders are not copied. Dragging files out of the window is not supported.
 
 ## Getting started
 
-The exe is not stored in git. With Python 3.8 or newer installed, run this in
-PowerShell to create `Phone Transfer.exe`, then double-click it:
+Download `PhoneTransfer.exe` from the
+[latest release](https://github.com/BoykoNeov/adb-phone-transfer/releases/latest)
+and double-click it. Python is not needed. The exe is not signed, so Windows may
+show a warning the first time.
+
+To build it yourself with Python 3.8 or newer, run this in PowerShell:
 
     .\build.ps1
 
