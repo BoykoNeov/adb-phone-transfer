@@ -1,7 +1,7 @@
 """Phone Transfer - copy files between an Android phone and this PC over adb.
 
-Needs only Python 3.8+ (tkinter included) and adb. Never overwrites or deletes
-existing files on either side.
+Needs Python 3.8+ (tkinter included) and adb. Drag and drop also needs the
+tkinterdnd2 package. Never overwrites or deletes existing files on either side.
 """
 import os
 import queue
@@ -12,14 +12,26 @@ import subprocess
 import threading
 import time
 import tkinter as tk
-from collections import namedtuple
+from collections import deque, namedtuple
 from tkinter import filedialog, messagebox, ttk
+
+try:
+    from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
+except ImportError:  # everything except drag and drop still works
+    TkinterDnD = None
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ROOT = "/sdcard"
 SHORTCUTS = [("Storage", ROOT), ("Camera", ROOT + "/DCIM/Camera"),
              ("Pictures", ROOT + "/Pictures"), ("Downloads", ROOT + "/Download"),
              ("Documents", ROOT + "/Documents")]
+# Small files are copied many at a time, because starting adb for each is slow.
+SMALL_FILE = 8 * 1024 ** 2
+BATCH_BYTES = 64 * 1024 ** 2
+BATCH_FILES = 100
+BATCH_CHARS = 12000  # Windows limits a command line to 32767 characters
+STALL_SECONDS = 30      # give up on a copy that has not moved for this long
+RECONNECT_SECONDS = 15  # how long to wait for a phone whose USB connection dropped
 DEFAULT_DEST = os.path.join(os.path.expanduser("~"), "Downloads", "Phone")
 
 Entry = namedtuple("Entry", "name path is_dir size mtime")
@@ -73,6 +85,26 @@ def list_devices():
     return devices
 
 
+def find_devices():
+    """Like list_devices, but restarts adb if it sees no working phone.
+
+    After a USB drop the adb server can lose a phone that is still plugged in,
+    or keep listing it as offline.
+    """
+    def usable():
+        return any(state != "offline" for _, state, _ in devices)
+
+    devices = list_devices()
+    if not usable():
+        run(["kill-server"], 15)
+        run(["start-server"], 30)
+        deadline = time.monotonic() + 5  # a new server needs a moment to find phones
+        while not usable() and time.monotonic() < deadline:
+            time.sleep(0.5)
+            devices = list_devices()
+    return devices
+
+
 def stat_files(serial, path, find_args, timeout):
     """Run find+stat on the phone; return ([Entry], error text)."""
     # The trailing slash makes find follow /sdcard, which is a symlink.
@@ -121,54 +153,136 @@ def plan_jobs(serial, entries):
     return jobs, warnings
 
 
-def choose_target(job, dest):
-    """Return (path, already_copied). Never picks a path that would overwrite a file."""
-    wanted = os.path.join(dest, *job.parts)
-    base, ext = os.path.splitext(wanted)
-    target, n = wanted, 0
-    while os.path.lexists(target):
-        if os.path.isfile(target):
-            st = os.stat(target)
-            if st.st_size == job.size and abs(st.st_mtime - job.mtime) <= 2:
-                return target, True
-        n += 1
-        target = "%s (%d)%s" % (base, n, ext)
-    return target, False
+def wait_for_phone(serial):
+    """True if the phone is connected, or comes back within a few seconds."""
+    for restart in (False, True):
+        try:
+            if restart and not find_devices():
+                return False
+            if run(["-s", serial, "wait-for-device"], RECONNECT_SECONDS).returncode == 0:
+                return True
+        except AdbError:
+            pass
+    return False
 
 
-def pull(serial, job, target, on_bytes, cancel):
-    """Copy one file through a temporary .part file. Returns False if cancelled."""
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    part = target + ".part"
-    n = 0
-    while os.path.lexists(part):
-        n += 1
-        part = "%s.%d.part" % (target, n)
-    proc = subprocess.Popen([ADB, "-s", serial, "pull", "-a", job.source, part],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+def adb_copy(args, on_poll, cancel):
+    """Run a long adb command. Returns (exit code, last output line), or None if cancelled.
+
+    on_poll() reports progress and returns the bytes copied so far. adb can hang for
+    good when the USB connection drops, so a copy that stops moving raises AdbError.
+    """
+    size, moved = None, time.monotonic()
+    proc = subprocess.Popen([ADB] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                             creationflags=NO_WINDOW)
     try:
         while True:
             try:
-                output = proc.communicate(timeout=0.2)[0]
-                break
+                lines = proc.communicate(timeout=0.25)[0].strip().splitlines()
+                return proc.returncode, lines[-1] if lines else "copy failed"
             except subprocess.TimeoutExpired:
                 if cancel.is_set():
-                    return False
-                if os.path.exists(part):
-                    on_bytes(os.path.getsize(part))
-        if proc.returncode:
-            lines = output.strip().splitlines()
-            raise AdbError(lines[-1] if lines else "copy failed")
-        os.rename(part, target)  # on Windows this refuses to overwrite
-        return True
+                    return None
+                try:
+                    new_size = on_poll()
+                except AdbError:
+                    new_size = size
+                if new_size != size:
+                    size, moved = new_size, time.monotonic()
+                elif time.monotonic() - moved > STALL_SECONDS:
+                    raise AdbError("the phone stopped responding")
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.communicate()
-        if os.path.exists(part):
-            os.remove(part)
+
+
+# PcFolder and PhoneFolder are the two kinds of destination. Both offer:
+#   free()               free space in bytes
+#   choose_target(job)   (path, already_copied); never a path that is in use
+#   copy(...)            copy one file; False if cancelled, AdbError/OSError if it failed
+#   copy_batch(...)      copy many at once; returns one bool per file
+#   clean_up()           last chance to remove temporary files
+# on_bytes(bytes, files) reports how much of the current call is done. Data is written
+# under a temporary .part name first, so an interrupted copy never looks complete.
+
+class PcFolder:
+    place = "this PC"
+
+    def __init__(self, serial, path):
+        self.serial, self.path = serial, path
+        os.makedirs(path, exist_ok=True)
+
+    def free(self):
+        return shutil.disk_usage(self.path).free
+
+    def clean_up(self):
+        pass  # local temporary files are always removed straight away
+
+    def choose_target(self, job):
+        wanted = os.path.join(self.path, *job.parts)
+        base, ext = os.path.splitext(wanted)
+        target, n = wanted, 0
+        while os.path.lexists(target):
+            if os.path.isfile(target):
+                st = os.stat(target)
+                if st.st_size == job.size and abs(st.st_mtime - job.mtime) <= 2:
+                    return target, True
+            n += 1
+            target = "%s (%d)%s" % (base, n, ext)
+        return target, False
+
+    def copy(self, job, target, on_bytes, cancel):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        part = "%s.%d.part" % (target, time.time_ns())
+
+        def poll():
+            size = os.path.getsize(part) if os.path.exists(part) else 0
+            on_bytes(size, 0)
+            return size
+
+        try:
+            result = adb_copy(["-s", self.serial, "pull", "-a", job.source, part], poll, cancel)
+            if result is None:
+                return False
+            if result[0]:
+                raise AdbError(result[1])
+            os.rename(part, target)  # on Windows this refuses to overwrite
+            return True
+        finally:
+            if os.path.exists(part):
+                os.remove(part)
+
+    def copy_batch(self, pairs, on_bytes, cancel):
+        stage = os.path.join(self.path, "phone-transfer-%d.part" % time.time_ns())
+        os.mkdir(stage)
+
+        def poll():
+            sizes = [os.path.getsize(f.path) for f in os.scandir(stage)]
+            on_bytes(sum(sizes), max(len(sizes) - 1, 0))
+            return sum(sizes)
+
+        try:
+            result = adb_copy(["-s", self.serial, "pull", "-a"]
+                              + [job.source for job, _ in pairs] + [stage], poll, cancel)
+            if result is None:
+                return [False] * len(pairs)
+            return [self.unstage(stage, job, target) for job, target in pairs]
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+    @staticmethod
+    def unstage(stage, job, target):
+        staged = os.path.join(stage, job.parts[-1])
+        try:
+            if os.path.getsize(staged) != job.size:
+                return False
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.rename(staged, target)
+            return True
+        except OSError:
+            return False
 
 
 def plan_uploads(paths):
@@ -197,11 +311,12 @@ def plan_uploads(paths):
 
 
 class PhoneFolder:
-    """A destination folder on the phone, and what it already contains."""
+    place = "the phone"
 
     def __init__(self, serial, path, jobs):
         self.serial, self.path = serial, path.rstrip("/")
         self.made = set()
+        self.leftovers = set()  # temporary paths that could not be removed yet
         # Keys are lower case because phone storage ignores case.
         self.existing = {e.path.lower(): e for e in list_dir(serial, path)}
         for top in {j.parts[0] for j in jobs if len(j.parts) > 1}:
@@ -223,7 +338,6 @@ class PhoneFolder:
         return int(blocks) * int(size)
 
     def choose_target(self, job):
-        """Return (path, already_copied), like the PC version above."""
         wanted = "/".join([self.path] + job.parts)
         folder, name = wanted.rsplit("/", 1)
         base, ext = os.path.splitext(name)
@@ -236,48 +350,151 @@ class PhoneFolder:
             target = "%s/%s (%d)%s" % (folder, base, n, ext)
         return target, False
 
-    def push(self, job, target, on_bytes, cancel):
-        """Send one file through a temporary .part file. Returns False if cancelled."""
+    def remember(self, job, target):
+        self.existing[target.lower()] = Entry(target.rsplit("/", 1)[-1], target, False,
+                                              job.size, job.mtime)
+
+    def discard(self, path):
+        """Remove one of our own temporary files or folders."""
+        self.leftovers.add(path)
+        if wait_for_phone(self.serial):
+            self.clean_up()
+
+    def clean_up(self):
+        for path in sorted(self.leftovers):
+            try:
+                self.shell("rm -rf " + shlex.quote(path))
+                self.leftovers.discard(path)
+            except AdbError:
+                pass  # tried again after the next file, and at the end
+
+    def copy(self, job, target, on_bytes, cancel):
         folder = target.rsplit("/", 1)[0]
         if folder not in self.made:
             self.shell("mkdir -p " + shlex.quote(folder))
             self.made.add(folder)
         part = "%s.%d.part" % (target, time.time_ns())
         quoted = shlex.quote(part)
-        proc = subprocess.Popen([ADB, "-s", self.serial, "push", job.source, part],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-                                creationflags=NO_WINDOW)
+
+        def poll():
+            out = run(["-s", self.serial, "shell", "stat -c %s " + quoted], 10).stdout.strip()
+            size = int(out) if out.isdigit() else 0
+            on_bytes(size, 0)
+            return size
+
         moved = False
         try:
-            while True:
-                try:
-                    output = proc.communicate(timeout=0.3)[0]
-                    break
-                except subprocess.TimeoutExpired:
-                    if cancel.is_set():
-                        return False
-                    size = run(["-s", self.serial, "shell", "stat -c %s " + quoted]).stdout.strip()
-                    if size.isdigit():
-                        on_bytes(int(size))
-            if proc.returncode:
-                lines = output.strip().splitlines()
-                raise AdbError(lines[-1] if lines else "sending failed")
+            result = adb_copy(["-s", self.serial, "push", job.source, part], poll, cancel)
+            if result is None:
+                return False
+            if result[0]:
+                raise AdbError(result[1])
             self.shell("if [ -e {1} ]; then echo 'a file with this name appeared on the phone' >&2; "
                        "exit 1; fi; mv {0} {1}".format(quoted, shlex.quote(target)))
             moved = True
-            self.existing[target.lower()] = Entry(target.rsplit("/", 1)[-1], target, False,
-                                                  job.size, job.mtime)
+            self.remember(job, target)
             return True
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.communicate()
             if not moved:
-                try:
-                    self.shell("rm -f " + quoted)
-                except AdbError:
-                    pass  # phone unplugged; nothing more can be done
+                self.discard(part)
+
+    def copy_batch(self, pairs, on_bytes, cancel):
+        stage = "%s/phone-transfer-%d.part" % (self.path, time.time_ns())
+        quoted = shlex.quote(stage)
+        self.shell("mkdir " + quoted)
+
+        def poll():
+            out = run(["-s", self.serial, "shell", "stat -c %s " + quoted + "/*"], 10).stdout.split()
+            sizes = [int(x) for x in out if x.isdigit()]
+            on_bytes(sum(sizes), max(len(sizes) - 1, 0))
+            return sum(sizes)
+
+        try:
+            result = adb_copy(["-s", self.serial, "push"] + [job.source for job, _ in pairs]
+                              + [stage + "/"], poll, cancel)
+            if result is None or result[0]:
+                return [False] * len(pairs)
+            folders = sorted({target.rsplit("/", 1)[0] for _, target in pairs})
+            script = ["cd %s && mkdir -p %s || exit 1" % (
+                          quoted, " ".join(shlex.quote(f) for f in folders)),
+                      'm() { if [ ! -e "$2" ] && mv "./$1" "$2"; then echo ok; else echo no; fi; }']
+            script += ["m %s %s" % (shlex.quote(job.parts[-1]), shlex.quote(target))
+                       for job, target in pairs]
+            answers = run(["-s", self.serial, "shell", "\n".join(script)], 300).stdout.split()
+            if len(answers) != len(pairs):
+                raise AdbError("The phone stopped responding.")
+            done = [a == "ok" for a in answers]
+            for (job, target), ok in zip(pairs, done):
+                if ok:
+                    self.remember(job, target)
+            return done
+        finally:
+            self.discard(stage)
+
+
+def make_batches(jobs, dest_length=0):
+    """Group small files into lists that adb can copy in one go; the rest stay alone.
+
+    Files in a batch share one temporary folder, so their names must differ.
+    """
+    batches, groups = [], []  # a group is [jobs, names, bytes, characters]
+    for job in jobs:
+        name = job.parts[-1]
+        # adb keeps the source name, so a file that must be renamed goes alone.
+        if job.size > SMALL_FILE or re.split(r"[\\/]", job.source)[-1] != name:
+            batches.append([job])
+            continue
+        target = dest_length + sum(len(p) + 1 for p in job.parts)
+        chars = max(len(job.source) + 3, 2 * target + len(name) + 10)
+        for g in groups:
+            if (len(g[0]) < BATCH_FILES and g[2] + job.size <= BATCH_BYTES
+                    and g[3] + chars <= BATCH_CHARS and name.lower() not in g[1]):
+                g[0].append(job)
+                g[1].add(name.lower())
+                g[2] += job.size
+                g[3] += chars
+                break
+        else:
+            groups.append([[job], {name.lower()}, job.size, chars])
+            batches.append(groups[-1][0])
+    return batches
+
+
+class Rate:
+    """Speed over the last few seconds, and the time left at that speed."""
+    WINDOW = 8
+
+    def __init__(self, total):
+        self.total = total
+        self.samples = deque()
+
+    def update(self, now, done):
+        """Return text such as '35.0 MB/s, 2 min left', or '' until it is known."""
+        self.samples.append((now, done))
+        while now - self.samples[0][0] > self.WINDOW and len(self.samples) > 2:
+            self.samples.popleft()
+        elapsed = now - self.samples[0][0]
+        moved = done - self.samples[0][1]
+        if elapsed < 1 or moved <= 0:
+            return ""
+        speed = moved / elapsed
+        return "%s/s, %s left" % (human(speed), duration((self.total - done) / speed))
+
+
+def duration(seconds):
+    seconds = max(1, int(round(seconds)))
+    if seconds < 60:
+        return "%d s" % seconds
+    minutes = int(round(seconds / 60))
+    if minutes < 60:
+        return "%d min" % minutes
+    return "%d h %d min" % divmod(minutes, 60)
+
+
+def matches(name, query):
+    """True if the name contains every word of the query, in any order."""
+    name = name.casefold()
+    return all(word in name for word in query.casefold().split())
 
 
 def human(size):
@@ -290,7 +507,7 @@ def human(size):
 
 # ------------------------------------------------------------------------ GUI
 
-class App(tk.Tk):
+class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Phone Transfer")
@@ -309,7 +526,13 @@ class App(tk.Tk):
         self.sort_key, self.sort_desc = "name", False
         self.build()
         self.protocol("WM_DELETE_WINDOW", self.close)
-        self.after(50, self.pump)
+        self.pump_id = self.after(50, self.pump)
+        if TkinterDnD:
+            self.drop_target_register(DND_FILES)
+            self.dnd_bind("<<DropEnter>>", self.on_drag)
+            self.dnd_bind("<<DropPosition>>", self.on_drag)
+            self.dnd_bind("<<DropLeave>>", lambda e: self.show_selection())
+            self.dnd_bind("<<Drop>>", self.on_drop)
         self.refresh_devices()
 
     def build(self):
@@ -321,6 +544,13 @@ class App(tk.Tk):
         self.device_box.pack(side="left", padx=6)
         self.device_box.bind("<<ComboboxSelected>>", lambda e: self.pick_device())
         ttk.Button(top, text="Reconnect", command=self.refresh_devices).pack(side="left")
+        self.search = tk.StringVar()
+        self.search.trace_add("write", lambda *a: self.on_search())
+        box = ttk.Entry(top, textvariable=self.search, width=28)
+        box.pack(side="right")
+        ttk.Label(top, text="Search this folder:").pack(side="right", padx=6)
+        box.bind("<Escape>", lambda e: self.search.set(""))
+        self.bind("<Control-f>", lambda e, b=box: b.focus_set())
 
         nav = ttk.Frame(self)
         nav.pack(fill="x", **pad)
@@ -350,7 +580,8 @@ class App(tk.Tk):
         self.copy_button.pack(side="left")
         row = ttk.Frame(bottom)
         row.pack(fill="x", pady=(6, 0))
-        ttk.Label(row, text="Send to the phone folder shown above:").pack(side="left")
+        ttk.Label(row, text="Send to the phone folder shown above"
+                  + (" (or drop files here):" if TkinterDnD else ":")).pack(side="left")
         self.files_button = ttk.Button(row, text="Send files…", command=self.send_files)
         self.files_button.pack(side="left", padx=6)
         self.folder_button = ttk.Button(row, text="Send folder…", command=self.send_folder)
@@ -386,7 +617,7 @@ class App(tk.Tk):
             except queue.Empty:
                 break
             callback()
-        self.after(50, self.pump)
+        self.pump_id = self.after(50, self.pump)
 
     def background(self, work, done, failed):
         def target():
@@ -407,7 +638,7 @@ class App(tk.Tk):
 
     def refresh_devices(self):
         self.say("Looking for phones…")
-        self.background(list_devices, self.show_devices, self.say)
+        self.background(find_devices, self.show_devices, self.say)
 
     def show_devices(self, devices):
         self.devices = devices
@@ -454,7 +685,10 @@ class App(tk.Tk):
 
         def done(entries):
             if request == self.request:
+                moved = path != self.path
                 self.path, self.entries = path, entries
+                if moved:
+                    self.search.set("")
                 self.path_var.set(path)
                 self.fill()
                 self.show_selection()
@@ -473,7 +707,8 @@ class App(tk.Tk):
     def fill(self):
         self.tree.delete(*self.tree.get_children())
         self.rows = {}
-        items = sorted(self.entries, reverse=self.sort_desc,
+        visible = [e for e in self.entries if matches(e.name, self.search.get())]
+        items = sorted(visible, reverse=self.sort_desc,
                        key=lambda e: e.name.lower() if self.sort_key == "name"
                        else getattr(e, self.sort_key))
         items.sort(key=lambda e: not e.is_dir)  # stable: folders stay first
@@ -482,6 +717,11 @@ class App(tk.Tk):
             row = self.tree.insert("", "end", text=("📁 " if e.is_dir else "📄 ") + e.name,
                                    values=("" if e.is_dir else human(e.size), date))
             self.rows[row] = e
+
+    def on_search(self):
+        self.note = ""
+        self.fill()
+        self.show_selection()
 
     def sort_by(self, key):
         # Dates and sizes are most useful newest/largest first.
@@ -503,6 +743,9 @@ class App(tk.Tk):
 
     def show_selection(self):
         chosen = self.selected()
+        if not chosen and self.search.get().strip():
+            self.say("%d of %d items match the search." % (len(self.rows), len(self.entries)))
+            return
         if not chosen:
             self.say(self.note or "%d items. Select files or folders, then press Copy to PC."
                      % len(self.entries))
@@ -544,10 +787,22 @@ class App(tk.Tk):
     def send_folder(self):
         if self.phone_ready():
             folder = filedialog.askdirectory(title="Send folder to " + self.path, mustexist=True)
-            if folder and not os.path.basename(os.path.normpath(folder)):
-                messagebox.showerror("Phone Transfer", "Choose a folder, not a whole drive.")
-            elif folder:
+            if folder:
                 self.send([folder])
+
+    def on_drag(self, event):
+        if self.copying or not self.serial:
+            return REFUSE_DROP
+        self.say("Drop to send to %s" % self.path)
+        return COPY
+
+    def on_drop(self, event):
+        if self.copying or not self.serial:
+            return REFUSE_DROP
+        paths = self.tk.splitlist(event.data)
+        # Return first: Explorer stays frozen until the drop is answered.
+        self.after(10, lambda: self.send(paths))
+        return COPY
 
     def phone_ready(self):
         if not self.serial:
@@ -555,7 +810,9 @@ class App(tk.Tk):
         return bool(self.serial)
 
     def send(self, paths):
-        if paths and self.phone_ready():
+        if any(not os.path.basename(os.path.normpath(p)) for p in paths):
+            messagebox.showerror("Phone Transfer", "Choose files or folders, not a whole drive.")
+        elif paths and self.phone_ready():
             self.start(self.upload, list(paths), self.path)
 
     def start(self, work, items, dest):
@@ -590,55 +847,80 @@ class App(tk.Tk):
 
     def download(self, serial, chosen, dest):
         jobs, problems = plan_jobs(serial, chosen)
-        os.makedirs(dest, exist_ok=True)
-        return self.transfer(
-            serial, jobs, problems, shutil.disk_usage(dest).free, "this PC",
-            lambda job: choose_target(job, dest),
-            lambda job, target, on_bytes: pull(serial, job, target, on_bytes, self.cancel))
+        return self.transfer(jobs, problems, PcFolder(serial, dest))
 
     def upload(self, serial, paths, dest):
         jobs, problems = plan_uploads(paths)
-        phone = PhoneFolder(serial, dest, jobs)
-        return self.transfer(
-            serial, jobs, problems, phone.free(), "the phone", phone.choose_target,
-            lambda job, target, on_bytes: phone.push(job, target, on_bytes, self.cancel))
+        return self.transfer(jobs, problems, PhoneFolder(serial, dest, jobs))
 
-    def transfer(self, serial, jobs, problems, free, place, choose, copy):
+    def transfer(self, jobs, problems, dest):
         """Copy every job that is not already there. Returns (summary, problems)."""
-        todo = [job for job in jobs if not choose(job)[1]]
+        todo = [job for job in jobs if not dest.choose_target(job)[1]]
         skipped = len(jobs) - len(todo)
         total = sum(j.size for j in todo)
+        free = dest.free()
         if total > free:
             raise AdbError("Not enough space on %s: need %s, only %s free."
-                           % (place, human(total), human(free)))
-        finished = copied = 0
-        for i, job in enumerate(todo, 1):
-            if self.cancel.is_set():
+                           % (dest.place, human(total), human(free)))
+        rate = Rate(total)
+        handled = finished = copied = 0  # files dealt with, their bytes, files copied
+        connected = True
+
+        def report(name, limit, size=0, files=0):
+            done = finished + min(size, limit)
+            speed = rate.update(time.monotonic(), done)
+            self.progress("%d of %d - %s   (%s of %s%s)" % (
+                min(handled + files + 1, len(todo)), len(todo), name, human(done), human(total),
+                ", " + speed if speed else ""), done / total if total else 0)
+
+        for batch in make_batches(todo, len(dest.path) + 1):
+            if self.cancel.is_set() or not connected:
                 break
-
-            def on_bytes(n, base=finished, i=i, job=job):
-                done = base + min(n, job.size)
-                self.progress("%d of %d - %s   (%s of %s)" % (
-                    i, len(todo), job.parts[-1], human(done), human(total)),
-                    done / total if total else 0)
-
-            on_bytes(0)
-            try:
-                target, exists = choose(job)
-                if exists:
-                    skipped += 1
-                elif copy(job, target, on_bytes):
-                    copied += 1
-                else:
+            if len(batch) > 1:
+                pairs = [(job, dest.choose_target(job)[0]) for job in batch]
+                limit = sum(j.size for j in batch)
+                name = "small files"
+                report(name, limit)
+                try:
+                    results = dest.copy_batch(
+                        pairs, lambda n, f: report(name, limit, n, f), self.cancel)
+                except (AdbError, OSError):
+                    results = [False] * len(batch)
+                good = [job for job, ok in zip(batch, results) if ok]
+                copied += len(good)
+                handled += len(good)
+                finished += sum(j.size for j in good)
+                # Retry the others one by one, which also finds the exact error.
+                batch = [job for job, ok in zip(batch, results) if not ok]
+            for job in batch:
+                if self.cancel.is_set():
                     break
-            except (AdbError, OSError) as e:
-                problems.append("%s: %s" % ("/".join(job.parts), e))
-                if run(["-s", serial, "get-state"]).stdout.strip() != "device":
+                report(job.parts[-1], job.size)
+                for last_try in (False, True):
+                    try:
+                        target, exists = dest.choose_target(job)
+                        if exists:
+                            skipped += 1
+                        elif dest.copy(job, target,
+                                       lambda n, f: report(job.parts[-1], job.size, n), self.cancel):
+                            copied += 1
+                        break
+                    except (AdbError, OSError) as e:
+                        connected = wait_for_phone(dest.serial)
+                        if last_try or not connected or self.cancel.is_set():
+                            problems.append("%s: %s" % ("/".join(job.parts), e))
+                            break
+                if self.cancel.is_set():
+                    break
+                if not connected:
                     problems.append("The phone was disconnected, so copying stopped.")
                     break
-            finished += job.size
+                handled += 1
+                finished += job.size
+        dest.clean_up()
         summary = "%s: %d copied to %s" % (
-            "Cancelled" if self.cancel.is_set() else "Done", copied, place)
+            "Cancelled" if self.cancel.is_set() else "Done" if connected else "Stopped",
+            copied, dest.place)
         if skipped:
             summary += ", %d already there" % skipped
         if problems:
@@ -667,6 +949,10 @@ class App(tk.Tk):
                 self.update()
                 time.sleep(0.05)
         self.destroy()
+
+    def destroy(self):
+        self.after_cancel(self.pump_id)
+        super().destroy()
 
 
 if __name__ == "__main__":
