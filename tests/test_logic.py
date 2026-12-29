@@ -1,5 +1,6 @@
 """Tests that need no phone."""
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -94,7 +95,7 @@ class Batches(unittest.TestCase):
             self.assertLess(sum(len(j.source) + 3 for j in b), 32000)
 
 
-class PcSide(unittest.TestCase):
+class TempFolder(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -108,6 +109,8 @@ class PcSide(unittest.TestCase):
         os.utime(path, (mtime, mtime))
         return path
 
+
+class PcSide(TempFolder):
     def test_choose_target(self):
         dest = pt.PcFolder("serial", self.dir)
         path = os.path.join(self.dir, "a.txt")
@@ -156,6 +159,99 @@ class AdbCopy(unittest.TestCase):
             sizes = iter(range(1000))
             self.assertEqual(self.copy("import time; time.sleep(2); print('ok')", lambda: next(sizes)),
                              (0, "ok"))
+
+
+class Deleting(unittest.TestCase):
+    def test_can_delete(self):
+        for path in ("/sdcard/a.txt", "/sdcard/DCIM/Camera", "/storage/emulated/0/a",
+                     "/storage/1234-ABCD/a", "/sdcard/..a"):
+            self.assertTrue(pt.can_delete(path), path)
+        for path in ("/", "/sdcard", "/sdcard/", "/storage", "/storage/emulated", "/storage/emulated/0",
+                     "/storage/1234-ABCD", "/storage/self/primary", "/data/local/tmp/a",
+                     "/sdcard/../storage/emulated", "/sdcard/./", ""):
+            self.assertFalse(pt.can_delete(path), path)
+
+    def test_refuses_before_running_anything(self):
+        entries = [pt.Entry(p, p, True, 0, 0) for p in ("/sdcard/ok", "/storage")]
+        with mock.patch.object(pt, "run") as run:
+            with self.assertRaises(pt.AdbError):
+                pt.delete_entries("serial", entries)
+        run.assert_not_called()
+
+    def test_batches(self):
+        entries = [pt.Entry("x", "/sdcard/" + "'" * 200 + str(i), False, 1, 1) for i in range(60)]
+        batches = pt.item_batches(entries)
+        self.assertEqual([e for b in batches for e in b], entries)
+        for b in batches:
+            self.assertLessEqual(len(b), pt.ITEMS_PER_CALL)
+            self.assertLessEqual(sum(len(pt.shlex.quote(e.path)) for e in b), pt.BATCH_CHARS)
+
+
+class Moving(unittest.TestCase):
+    def problem(self, source, dest):
+        return pt.move_problem([pt.Entry(source.rsplit("/", 1)[-1], source, True, 0, 0)], dest)
+
+    def test_allowed(self):
+        for source, dest in (("/sdcard/a", "/sdcard/b"), ("/sdcard/a", "/sdcard/ab"),
+                             ("/sdcard/a/b", "/sdcard"), ("/sdcard/a", "/storage/1234-ABCD")):
+            self.assertIsNone(self.problem(source, dest), (source, dest))
+
+    def test_refused(self):
+        for source, dest in (("/sdcard/a", "/sdcard"), ("/sdcard/a", "/sdcard/a"),
+                             ("/sdcard/a", "/sdcard/A/b"), ("/sdcard/a", "/storage/emulated/0/a/b"),
+                             ("/sdcard/a", "/storage/emulated/0"), ("/sdcard/a", "/sdcard//a//b"),
+                             ("/sdcard", "/sdcard/a"), ("/sdcard/a", "/data/local/tmp"),
+                             ("/sdcard/a", "/"), ("/sdcard/a", "/sdcard/b/../a")):
+            self.assertIsNotNone(self.problem(source, dest), (source, dest))
+
+    def test_refuses_before_running_anything(self):
+        with mock.patch.object(pt, "run") as run:
+            with self.assertRaises(pt.AdbError):
+                pt.move_entries("serial", [pt.Entry("a", "/sdcard/a", True, 0, 0)], "/sdcard/a/b")
+        run.assert_not_called()
+
+    def test_folder_names(self):
+        for name in ("Trip 2026", "снимки", ".hidden", "it's $HOME"):
+            self.assertIsNone(pt.name_problem(name), name)
+        for name in ("", ".", "..", "a/b", "a:b", "dot.", "con", "д" * 128):
+            self.assertIsNotNone(pt.name_problem(name), name)
+
+
+class RemovingFromPc(TempFolder):
+    def test_recycle(self):
+        paths = [self.write("it's ü [a].txt", 1), self.write("page.htm", 1), self.write("used.txt", 1)]
+        kept = self.write("page_files/x.txt", 1)
+        with open(paths[2]):  # a file that is open cannot be removed
+            self.assertEqual(pt.recycle(paths), [paths[2]])
+        self.assertEqual([os.path.exists(p) for p in paths + [kept]], [False, False, True, True])
+
+    def test_remove_empty_folders(self):
+        self.write("outer/top/keep/b.txt", 1)
+        os.makedirs(os.path.join(self.dir, "outer/top/a/b"))
+        jobs = [pt.Job(os.path.join(self.dir, "outer", "top", *p), ["top"] + p, 1, 1)
+                for p in (["a", "b", "gone.txt"], ["keep", "gone.txt"])]
+        pt.remove_empty_folders(jobs)
+        self.assertEqual(os.listdir(os.path.join(self.dir, "outer", "top")), ["keep"])
+        os.remove(os.path.join(self.dir, "outer/top/keep/b.txt"))
+        pt.remove_empty_folders(jobs)
+        self.assertEqual(os.listdir(os.path.join(self.dir, "outer")), [])  # never above what was sent
+
+    def test_linked_folder(self):
+        self.write("elsewhere/x.txt", 1)
+        self.write("top/sub/y.txt", 1)
+        top, link = os.path.join(self.dir, "top"), os.path.join(self.dir, "top", "link")
+        subprocess.run(["cmd", "/c", "mklink", "/J", link, os.path.join(self.dir, "elsewhere")],
+                       check=True, stdout=subprocess.DEVNULL)
+        self.addCleanup(os.rmdir, link)  # removes only the link
+        x, y = (pt.Job(os.path.join(top, *p), ["top"] + p, 1, 1) for p in (["link", "x.txt"], ["sub", "y.txt"]))
+        self.assertEqual((pt.is_linked(x), pt.is_linked(y)), (True, False))
+        self.assertFalse(pt.is_linked(pt.Job(x.source, ["x.txt"], 1, 1)))  # chosen by itself
+
+    def test_local_hash(self):
+        path, cancel = self.write("a", 3), threading.Event()
+        self.assertEqual(pt.local_hash(path, cancel), pt.hashlib.sha256(b"xxx").hexdigest())
+        cancel.set()
+        self.assertIsNone(pt.local_hash(path, cancel))
 
 
 class PhoneNames(unittest.TestCase):

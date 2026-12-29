@@ -1,8 +1,13 @@
 """Phone Transfer - copy files between an Android phone and this PC over adb.
 
 Needs Python 3.8+ (tkinter included) and adb. Drag and drop also needs the
-tkinterdnd2 package. Never overwrites or deletes existing files on either side.
+tkinterdnd2 package. Copying never overwrites or deletes existing files on either
+side. Files on the phone are deleted only on request, after a confirmation, and
+moving them never replaces anything. Files on the PC are removed only when they are
+moved to the phone, after a confirmation and a check that the phone's copy is identical.
 """
+import ctypes
+import hashlib
 import os
 import queue
 import re
@@ -13,7 +18,8 @@ import threading
 import time
 import tkinter as tk
 from collections import deque, namedtuple
-from tkinter import filedialog, messagebox, ttk
+from ctypes import wintypes
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 try:
     from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
@@ -30,6 +36,7 @@ SMALL_FILE = 8 * 1024 ** 2
 BATCH_BYTES = 64 * 1024 ** 2
 BATCH_FILES = 100
 BATCH_CHARS = 12000  # Windows limits a command line to 32767 characters
+ITEMS_PER_CALL = 25  # deleted or moved per adb call; cancelling works between calls
 STALL_SECONDS = 30      # give up on a copy that has not moved for this long
 RECONNECT_SECONDS = 15  # how long to wait for a phone whose USB connection dropped
 DEFAULT_DEST = os.path.join(os.path.expanduser("~"), "Downloads", "Phone")
@@ -151,6 +158,151 @@ def plan_jobs(serial, entries):
             parts = [safe_name(p) for p in [e.name] + relative.split("/")]
             jobs.append(Job(f.path, parts, f.size, f.mtime))
     return jobs, warnings
+
+
+def can_delete(path):
+    """True only for paths inside shared storage or an SD card, never for a storage root."""
+    if any(part in (".", "..") for part in path.split("/")):
+        return False
+    return bool(re.match(r"/(sdcard|storage/emulated/\d+|storage/(?!emulated/|self/)[^/]+)/[^/]", path))
+
+
+def item_batches(entries):
+    batches, chars = [], 0
+    for e in entries:
+        size = len(shlex.quote(e.path)) + 3
+        if not batches or len(batches[-1]) >= ITEMS_PER_CALL or chars + size > BATCH_CHARS:
+            batches.append([])
+            chars = 0
+        batches[-1].append(e)
+        chars += size
+    return batches
+
+
+def delete_entries(serial, entries):
+    """Permanently delete files and folders from the phone.
+
+    Returns (one bool per entry, error text). The list of bools is shorter than
+    entries if the phone stopped responding part of the way through.
+    """
+    for e in entries:
+        if not can_delete(e.path):
+            raise AdbError("Refusing to delete %s" % e.path)
+    script = ['d() { rm -rf "$1"; if [ -e "$1" ] || [ -L "$1" ]; then echo no; else echo ok; fi; }']
+    script += ["d " + shlex.quote(e.path) for e in entries]
+    result = run(["-s", serial, "shell", "\n".join(script)], 600)
+    return [answer == "ok" for answer in result.stdout.split()], result.stderr.strip()
+
+
+def canonical(path):
+    """A form in which two paths to the same place on the phone are equal."""
+    path = re.sub("/+", "/", path + "/").rstrip("/").lower()  # phone storage ignores case
+    return re.sub(r"^/sdcard(?=/|$)", "/storage/emulated/0", path)
+
+
+def move_problem(entries, dest):
+    """Why the entries cannot be moved into the folder dest, or None if they can."""
+    if not can_delete(dest.rstrip("/") + "/x") or not all(can_delete(e.path) for e in entries):
+        return "Items can only be moved within the phone's storage."
+    target = canonical(dest)
+    for e in entries:
+        source = canonical(e.path)
+        if source.rsplit("/", 1)[0] == target:
+            return "%s is already in this folder." % e.name
+        if (target + "/").startswith(source + "/"):
+            return "The folder %s cannot be moved into itself." % e.name
+    return None
+
+
+def move_entries(serial, entries, dest):
+    """Move files and folders into dest by renaming them, which is instant.
+
+    Returns (one answer per entry, error text). The answers are ok, no, gone, exists
+    (the name is taken in dest) and other (dest is on another storage, so the item has
+    to be copied). There are fewer answers if the phone stopped responding.
+    """
+    problem = move_problem(entries, dest)
+    if problem:
+        raise AdbError(problem)
+    script = ["D=" + shlex.quote(dest.rstrip("/")),
+              '[ -d "$D" ] || { echo "The destination folder no longer exists." >&2; exit 1; }',
+              'V=$(stat -L -c %d "$D/")',
+              'm() { T="$D/${1##*/}"; if [ ! -e "$1" ]; then echo gone; '
+              'elif [ -e "$T" ] || [ -L "$T" ]; then echo exists; '
+              'elif [ "$(stat -c %d "$1")" != "$V" ]; then echo other; '
+              'elif mv "$1" "$T" && [ ! -e "$1" ]; then echo ok; else echo no; fi; }']
+    script += ["m " + shlex.quote(e.path) for e in entries]
+    result = run(["-s", serial, "shell", "\n".join(script)], 600)
+    return result.stdout.split(), result.stderr.strip()
+
+
+def move_by_copying(serial, entry, dest, on_bytes, cancel):
+    """Move one item to another storage. Returns False if cancelled.
+
+    The original is deleted only after the copy is complete and has been checked.
+    """
+    def shell(cmd, timeout=60):
+        result = run(["-s", serial, "shell", cmd], timeout)
+        if result.returncode:
+            raise AdbError(result.stderr.strip() or "phone command failed")
+        return result.stdout
+
+    def contents(folder, prefix):
+        found, error = stat_files(serial, folder, "-mindepth 1", 600)
+        if error:
+            raise AdbError(error.splitlines()[0])
+        return {prefix + e.path[len(folder):]: None if e.is_dir else e.size for e in found}
+
+    def poll():
+        size = shell("du -sk " + shlex.quote(stage), 10).split()[0]
+        on_bytes(int(size) * 1024)
+        return size
+
+    target = "%s/%s" % (dest.rstrip("/"), entry.name)
+    stage = "%s/phone-transfer-%d.part" % (dest.rstrip("/"), time.time_ns())
+    shell("mkdir " + shlex.quote(stage))
+    try:
+        # exec, so that stopping adb stops cp itself and not just the shell around it
+        result = adb_copy(["-s", serial, "shell", "exec cp -R --preserve=timestamps %s %s" % (
+            shlex.quote(entry.path), shlex.quote(stage + "/"))], poll, cancel)
+        if result is None or cancel.is_set():
+            return False
+        if result[0]:
+            raise AdbError(result[1])
+        name = "/" + entry.name
+        original = {name: None if entry.is_dir else entry.size}
+        if entry.is_dir:
+            original.update(contents(entry.path, name))
+        if contents(stage, "") != original:
+            raise AdbError("the copy does not match, so the original was kept")
+        shell("if [ -e {1} ]; then echo 'this name is already used in the destination' >&2; "
+              "exit 1; fi; mv {0} {1}".format(shlex.quote(stage + name), shlex.quote(target)))
+    finally:
+        if wait_for_phone(serial):
+            run(["-s", serial, "shell", "rm -rf " + shlex.quote(stage)], 600)
+    if delete_entries(serial, [entry])[0] != [True]:
+        raise AdbError("copied, but the original could not be fully deleted")
+    return True
+
+
+def name_problem(name):
+    """Why a new folder cannot have this name, or None if it can."""
+    if not name:
+        return "Enter a name."
+    if safe_name(name) != name:
+        return ('This name cannot be used. Avoid < > : " / \\ | ? * and a dot at the end, '
+                "and names reserved by Windows such as CON.")
+    if len(name.encode("utf-8")) > 255:
+        return "This name is too long."
+    return None
+
+
+def make_folder(serial, folder, name):
+    path = shlex.quote("%s/%s" % (folder.rstrip("/"), name))
+    result = run(["-s", serial, "shell", "if [ -e {0} ]; then echo 'that name is already used' >&2; "
+                  "exit 1; fi; mkdir {0}".format(path)])
+    if result.returncode:
+        raise AdbError(result.stderr.strip() or "the phone did not create it")
 
 
 def wait_for_phone(serial):
@@ -308,6 +460,74 @@ def plan_uploads(paths):
             for f in files:
                 add(os.path.join(folder, f), parts + [f])
     return jobs, warnings
+
+
+def local_hash(path, cancel):
+    """SHA-256 of a file on this PC, or None if cancelled."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while not cancel.is_set():
+            block = f.read(1024 ** 2)
+            if not block:
+                return digest.hexdigest()
+            digest.update(block)
+    return None
+
+
+def phone_hashes(serial, paths, size):
+    """Return {path: SHA-256}, without the files that could not be read. size is their total."""
+    result = run(["-s", serial, "shell", "sha256sum " + " ".join(shlex.quote(p) for p in paths)],
+                 60 + size / (10 * 1024 ** 2))
+    lines = [line.split(None, 1) for line in result.stdout.splitlines()]
+    return {fields[1]: fields[0] for fields in lines if len(fields) == 2}
+
+
+class FileOperation(ctypes.Structure):  # SHFILEOPSTRUCTW
+    _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", ctypes.c_void_p),
+                ("pTo", ctypes.c_void_p), ("fFlags", wintypes.WORD), ("fAborted", wintypes.BOOL),
+                ("hNameMappings", ctypes.c_void_p), ("title", ctypes.c_void_p)]
+
+
+def recycle(paths):
+    """Move files on this PC to the Recycle Bin. Returns the paths that are still there.
+
+    Windows deletes them permanently if the drive has no Recycle Bin.
+    """
+    def attempt(group):
+        names = ctypes.create_unicode_buffer("\0".join(group) + "\0")  # ends with two zeros
+        # FO_DELETE with ALLOWUNDO, NOCONFIRMATION, SILENT, NOERRORUI and NO_CONNECTED_ELEMENTS;
+        # without the last one, deleting page.htm would also delete the folder page_files.
+        operation = FileOperation(wFunc=3, pFrom=ctypes.addressof(names), fFlags=0x2454)
+        ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation))
+        return [p for p in group if os.path.lexists(p)]
+
+    left = attempt(paths)
+    # One file that is in use can stop the whole group, so try the others by themselves.
+    return [p for p in left if attempt([p])] if len(paths) > 1 else left
+
+
+def is_linked(job):
+    """True if the file is really somewhere else, behind a link inside the folder that was sent."""
+    top = folder = os.path.dirname(job.source)
+    for _ in job.parts[2:]:
+        top = os.path.dirname(top)
+    expected = os.path.join(os.path.realpath(top), os.path.relpath(folder, top))
+    return os.path.normcase(os.path.normpath(expected)) != os.path.normcase(os.path.realpath(folder))
+
+
+def remove_empty_folders(jobs):
+    """Remove the folders that the sent files were in, if nothing is left in them."""
+    folders = set()
+    for job in jobs:
+        folder = job.source
+        for _ in job.parts[1:]:  # up to and including the folder that was sent
+            folder = os.path.dirname(folder)
+            folders.add(folder)
+    for folder in sorted(folders, key=len, reverse=True):
+        try:
+            os.rmdir(folder)  # refuses if the folder is not empty
+        except OSError:
+            pass
 
 
 class PhoneFolder:
@@ -524,6 +744,7 @@ class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         self.note = ""  # result of the last transfer, shown until the user moves on
         self.request = 0  # discards listings that arrive after navigating away
         self.sort_key, self.sort_desc = "name", False
+        self.moving, self.moving_serial = [], None  # items picked up, waiting for Move here
         self.build()
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.pump_id = self.after(50, self.pump)
@@ -566,6 +787,19 @@ class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         bottom = ttk.Frame(self)
         bottom.pack(side="bottom", fill="x", **pad)
         self.status = tk.StringVar()
+        row = ttk.Frame(bottom)
+        row.pack(fill="x", pady=(0, 4))
+        self.new_button = ttk.Button(row, text="New folder…", command=self.new_folder)
+        self.new_button.pack(side="left")
+        self.move_button = ttk.Button(row, text="Move…", command=self.pick_up)
+        self.move_button.pack(side="left", padx=6)
+        self.here_button = ttk.Button(row, text="Move here", command=self.move_here, state="disabled")
+        self.here_button.pack(side="left")
+        self.forget_button = ttk.Button(row, text="Don't move", command=self.forget_move,
+                                        state="disabled")
+        self.forget_button.pack(side="left", padx=6)
+        self.delete_button = ttk.Button(row, text="Delete from phone…", command=self.delete)
+        self.delete_button.pack(side="right")
         ttk.Label(bottom, textvariable=self.status).pack(fill="x")
         self.bar = ttk.Progressbar(bottom, maximum=1.0)
         self.bar.pack(fill="x", pady=4)
@@ -580,12 +814,15 @@ class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         self.copy_button.pack(side="left")
         row = ttk.Frame(bottom)
         row.pack(fill="x", pady=(6, 0))
-        ttk.Label(row, text="Send to the phone folder shown above"
+        ttk.Label(row, text="Send to the folder above"
                   + (" (or drop files here):" if TkinterDnD else ":")).pack(side="left")
         self.files_button = ttk.Button(row, text="Send files…", command=self.send_files)
         self.files_button.pack(side="left", padx=6)
         self.folder_button = ttk.Button(row, text="Send folder…", command=self.send_folder)
         self.folder_button.pack(side="left")
+        self.move_from_pc = tk.BooleanVar(value=False)
+        self.move_check = ttk.Checkbutton(row, text="Move (remove from PC)", variable=self.move_from_pc)
+        self.move_check.pack(side="left", padx=8)
         self.cancel_button = ttk.Button(row, text="Cancel", command=self.cancel_transfer,
                                         state="disabled")
         self.cancel_button.pack(side="right")
@@ -605,6 +842,11 @@ class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         self.tree.bind("<Double-1>", self.on_double_click)
         self.tree.bind("<Return>", lambda e: self.open_row(self.tree.focus()))
         self.tree.bind("<BackSpace>", lambda e: self.go_up())
+        self.tree.bind("<Delete>", lambda e: self.delete())
+        self.tree.bind("<Control-x>", lambda e: self.pick_up())
+        self.tree.bind("<Control-v>", lambda e: self.move_here())
+        self.tree.bind("<Escape>", lambda e: self.forget_move())
+        self.bind("<Control-Shift-N>", lambda e: self.new_folder())
         self.tree.bind("<Control-a>", lambda e: self.tree.selection_set(self.tree.get_children()))
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.show_selection())
 
@@ -746,6 +988,10 @@ class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         if not chosen and self.search.get().strip():
             self.say("%d of %d items match the search." % (len(self.rows), len(self.entries)))
             return
+        if not chosen and self.moving and not self.note:
+            self.say("%s to move. Open the destination folder, then press Move here."
+                     % self.moving_text())
+            return
         if not chosen:
             self.say(self.note or "%d items. Select files or folders, then press Copy to PC."
                      % len(self.entries))
@@ -793,8 +1039,8 @@ class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
     def on_drag(self, event):
         if self.copying or not self.serial:
             return REFUSE_DROP
-        self.say("Drop to send to %s" % self.path)
-        return COPY
+        self.say("Drop to %s to %s" % ("move" if self.move_from_pc.get() else "send", self.path))
+        return COPY  # also for a move: the originals are removed here, never by Explorer
 
     def on_drop(self, event):
         if self.copying or not self.serial:
@@ -812,24 +1058,223 @@ class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
     def send(self, paths):
         if any(not os.path.basename(os.path.normpath(p)) for p in paths):
             messagebox.showerror("Phone Transfer", "Choose files or folders, not a whole drive.")
-        elif paths and self.phone_ready():
-            self.start(self.upload, list(paths), self.path)
+        elif paths and not self.copying and self.phone_ready():
+            serial, dest = self.serial, self.path  # these can change while the question is open
+            if not self.move_from_pc.get():
+                self.start(self.upload, list(paths), dest)
+            elif self.ask_move(paths, dest):
+                self.start(self.upload_and_remove, list(paths), dest, serial=serial)
+            else:
+                self.say("Nothing was moved.")
 
-    def start(self, work, items, dest):
+    def ask_move(self, paths, dest):
+        names = ["    " + os.path.normpath(p) for p in paths[:10]]
+        if len(paths) > 10:
+            names.append("    …and %d more" % (len(paths) - 10))
+        return messagebox.askyesno(
+            "Move to phone", "Move to %s on the phone?\n\n%s\n\nEach file is removed from this PC "
+            "after its copy on the phone has been checked. Removed files go to the Recycle Bin, but "
+            "drives without one, such as USB sticks and network folders, delete them permanently."
+            % (dest, "\n".join(names)), icon="warning", default="no")
+
+    # -- deleting: count the files, ask, and only then delete
+
+    def delete(self):
+        chosen = self.selected()
+        if not self.serial or not chosen:
+            self.say("Select files or folders first.")
+        elif not all(can_delete(e.path) for e in chosen):
+            messagebox.showerror("Phone Transfer",
+                                 "Only items inside the phone's storage can be deleted.")
+        else:
+            serial = self.serial
+            self.start(lambda serial, items, _: plan_jobs(serial, items), chosen, None,
+                       lambda plan: self.confirm_delete(serial, chosen, *plan))
+
+    def confirm_delete(self, serial, chosen, jobs, warnings):
+        if self.cancel.is_set() or not self.ask_delete(chosen, jobs, warnings):
+            self.set_copying(False)
+            self.say("Nothing was deleted.")
+            return
+        self.set_copying(False)
+        self.start(self.remove, chosen, None, serial=serial)
+
+    def ask_delete(self, chosen, jobs, warnings):
+        names = ["    %s%s" % (e.name, "  (folder and everything in it)" if e.is_dir else "")
+                 for e in chosen[:10]]
+        if len(chosen) > 10:
+            names.append("    …and %d more" % (len(chosen) - 10))
+        text = "Permanently delete from the phone?\n\nIn %s:\n%s\n\nTotal: %d files (%s), %d selected folders." % (
+            chosen[0].path.rsplit("/", 1)[0], "\n".join(names), len(jobs),
+            human(sum(j.size for j in jobs)), sum(e.is_dir for e in chosen))
+        if warnings:
+            text += "\nSome folders could not be read fully, so there may be more files."
+        return messagebox.askyesno("Delete from phone", text + "\n\nThis cannot be undone.",
+                                   icon="warning", default="no")
+
+    def remove(self, serial, chosen, _):
+        """Runs on a worker thread. Returns (summary, problems)."""
+        deleted, tried, problems, connected = 0, 0, [], True
+        for batch in item_batches(chosen):
+            if self.cancel.is_set():
+                break
+            self.progress("Deleting %d of %d…" % (tried + 1, len(chosen)), tried / len(chosen))
+            try:
+                results, error = delete_entries(serial, batch)
+            except AdbError as e:
+                results, error = [], str(e)
+            tried += len(batch)
+            deleted += sum(results)
+            problems += ["%s: could not be deleted" % e.name
+                         for e, ok in zip(batch, results) if not ok]
+            if error:
+                problems.append(error.splitlines()[0])
+            if len(results) < len(batch):
+                connected = False
+                problems.append("The phone stopped responding, so deleting stopped. "
+                                "Check the folder to see what is left.")
+                break
+        summary = "%s: %d of %d items deleted from the phone" % (
+            "Cancelled" if self.cancel.is_set() else "Done" if connected else "Stopped",
+            deleted, len(chosen))
+        if problems:
+            summary += ", %d problems" % len(problems)
+        return summary, problems
+
+    # -- moving: pick items up, open another folder, put them down there
+
+    def moving_text(self):
+        return self.moving[0].name if len(self.moving) == 1 else "%d items" % len(self.moving)
+
+    def set_moving(self, entries):
+        self.moving, self.moving_serial = entries, self.serial
+        self.here_button["text"] = "Move here (%d)" % len(entries) if entries else "Move here"
+        self.set_copying(self.copying)  # updates the buttons
+
+    def pick_up(self):
+        chosen = self.selected()
+        if self.copying:
+            return
+        if not self.serial or not chosen:
+            self.say("Select files or folders first.")
+        elif not all(can_delete(e.path) for e in chosen):
+            messagebox.showerror("Phone Transfer",
+                                 "Only items inside the phone's storage can be moved.")
+        else:
+            self.note = ""
+            self.set_moving(chosen)
+            self.tree.selection_set(())
+            self.show_selection()
+
+    def forget_move(self):
+        if self.moving and not self.copying:
+            self.set_moving([])
+            self.show_selection()
+
+    def move_here(self):
+        if self.copying or not self.moving or not self.phone_ready():
+            return
+        problem = ("These items are on another phone." if self.serial != self.moving_serial
+                   else move_problem(self.moving, self.path))
+        if problem:
+            messagebox.showerror("Phone Transfer", problem)
+            return
+        chosen = self.moving
+        self.set_moving([])
+        self.start(self.move, chosen, self.path)
+        self.status.set("Moving…")
+
+    def move(self, serial, chosen, dest):
+        """Runs on a worker thread. Returns (summary, problems)."""
+        reasons = {"gone": "no longer exists", "no": "could not be moved",
+                   "exists": "not moved, because this name is already used in the destination"}
+        moved, tried, problems, connected, to_copy = 0, 0, [], True, []
+        for batch in item_batches(chosen):
+            if self.cancel.is_set():
+                break
+            self.progress("Moving %d of %d…" % (tried + 1, len(chosen)), tried / len(chosen))
+            try:
+                answers, error = move_entries(serial, batch, dest)
+            except AdbError as e:
+                answers, error = [], str(e)
+            tried += len(batch)
+            moved += answers.count("ok")
+            to_copy += [e for e, answer in zip(batch, answers) if answer == "other"]
+            problems += ["%s: %s" % (e.name, reasons[answer])
+                         for e, answer in zip(batch, answers) if answer in reasons]
+            if error:
+                problems.append(error.splitlines()[0])
+            if len(answers) < len(batch):
+                connected = False
+                problems.append("Moving stopped early. Check both folders to see what was moved.")
+                break
+        for e in to_copy:
+            if self.cancel.is_set() or not connected:
+                break
+
+            def report(size, name=e.name, fraction=moved / len(chosen)):
+                self.progress("Moving %s to another storage…   (%s copied)" % (name, human(size)),
+                              fraction)
+
+            report(0)
+            try:
+                moved += move_by_copying(serial, e, dest, report, self.cancel)
+            except AdbError as error:
+                problems.append("%s: %s" % (e.name, error))
+                connected = wait_for_phone(serial)
+                if not connected:
+                    problems.append("The phone was disconnected, so moving stopped.")
+        summary = "%s: %d of %d items moved to %s" % (
+            "Cancelled" if self.cancel.is_set() else "Done" if connected else "Stopped",
+            moved, len(chosen), dest)
+        if problems:
+            summary += ", %d problems" % len(problems)
+        return summary, problems
+
+    def new_folder(self):
+        if self.copying or not self.phone_ready():
+            return
+        serial, folder = self.serial, self.path  # the listing can change while the question is open
+        name = simpledialog.askstring("New folder", "Create a folder in %s named:" % folder, parent=self)
+        if name is None:
+            return
+        name = name.strip()
+        problem = name_problem(name)
+        if problem:
+            messagebox.showerror("Phone Transfer", problem)
+            return
+
+        def work(serial, name, folder):
+            try:
+                make_folder(serial, folder, name)
+            except AdbError as e:
+                return "The folder was not created", ["%s: %s" % (name, e)]
+            return "Done: created the folder %s" % name, []
+
+        self.search.set("")  # so that the new folder is visible
+        self.start(work, name, folder, serial=serial)
+        self.status.set("Creating the folder…")
+
+    # -- running one job at a time
+
+    def start(self, work, items, dest, done=None, serial=None):
         if self.copying:
             return
         self.cancel.clear()
         self.set_copying(True)
         self.bar["value"] = 0
         self.status.set("Counting files…")
-        serial = self.serial
-        self.background(lambda: work(serial, items, dest), self.finish,
+        serial = serial or self.serial
+        self.background(lambda: work(serial, items, dest), done or self.finish,
                         lambda message: self.finish((message, [])))
 
     def set_copying(self, copying):
         self.copying = copying
-        for button in (self.copy_button, self.files_button, self.folder_button):
+        for button in (self.copy_button, self.files_button, self.folder_button,
+                       self.delete_button, self.new_button, self.move_button, self.move_check):
             button["state"] = "disabled" if copying else "normal"
+        for button in (self.here_button, self.forget_button):
+            button["state"] = "normal" if self.moving and not copying else "disabled"
         self.cancel_button["state"] = "normal" if copying else "disabled"
 
     def cancel_transfer(self):
@@ -853,9 +1298,71 @@ class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         jobs, problems = plan_uploads(paths)
         return self.transfer(jobs, problems, PhoneFolder(serial, dest, jobs))
 
-    def transfer(self, jobs, problems, dest):
-        """Copy every job that is not already there. Returns (summary, problems)."""
-        todo = [job for job in jobs if not dest.choose_target(job)[1]]
+    def upload_and_remove(self, serial, paths, dest):
+        """Send files, then remove from this PC those whose copy is identical."""
+        jobs, problems = plan_uploads(paths)
+        placed = []
+        summary, problems = self.transfer(jobs, problems, PhoneFolder(serial, dest, jobs), placed)
+        if self.cancel.is_set() or not summary.startswith("Done"):
+            return summary + "; nothing was removed from this PC", problems
+        # A file selected twice, for example inside a selected folder, is removed once.
+        placed = list({job.source: (job, target) for job, target in placed}.values())
+        total = len({job.source for job in jobs})
+        linked = {job.source for job, _ in placed if is_linked(job)}
+        problems += ["%s: copied, but kept on this PC, because it is in a linked folder" % p
+                     for p in sorted(linked)]
+        placed = [(job, target) for job, target in placed if job.source not in linked]
+        removed, checked = [], 0
+        by_source = {job.source: job for job, _ in placed}
+        for batch in item_batches([Entry(job.source, target, False, job.size, job.mtime)
+                                   for job, target in placed]):
+            if self.cancel.is_set():
+                break
+            self.progress("Checking the copies and removing the originals…   (%d of %d)"
+                          % (checked + 1, len(placed)), checked / len(placed))
+            checked += len(batch)
+            try:
+                hashes = phone_hashes(serial, [e.path for e in batch], sum(e.size for e in batch))
+            except AdbError as e:
+                problems.append("The copies could not be checked, so the remaining originals "
+                                "were kept: %s" % e)
+                break
+            same = []
+            for e in batch:
+                try:
+                    digest = local_hash(e.name, self.cancel)
+                except OSError as error:
+                    problems.append("%s: kept on this PC (%s)" % (e.name, error))
+                    continue
+                if digest and digest == hashes.get(e.path):
+                    same.append(e.name)
+                elif digest:
+                    problems.append("%s: kept on this PC, because the copy on the phone "
+                                    "is not identical" % e.name)
+            if same and not self.cancel.is_set():
+                left = recycle(same)
+                problems += ["%s: copied, but could not be removed from this PC" % p for p in left]
+                removed += [by_source[p] for p in same if p not in left]
+        remove_empty_folders(removed)
+        summary = "%s: %d of %d files moved to the phone" % (
+            "Cancelled" if self.cancel.is_set() else "Done", len(removed), total)
+        if problems:
+            summary += ", %d problems" % len(problems)
+        return summary, problems
+
+    def transfer(self, jobs, problems, dest, placed=None):
+        """Copy every job that is not already there. Returns (summary, problems).
+
+        (job, path) of every file that is now in dest is added to the list placed.
+        """
+        placed = [] if placed is None else placed
+        todo = []
+        for job in jobs:
+            target, exists = dest.choose_target(job)
+            if exists:
+                placed.append((job, target))
+            else:
+                todo.append(job)
         skipped = len(jobs) - len(todo)
         total = sum(j.size for j in todo)
         free = dest.free()
@@ -887,6 +1394,7 @@ class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
                 except (AdbError, OSError):
                     results = [False] * len(batch)
                 good = [job for job, ok in zip(batch, results) if ok]
+                placed += [pair for pair, ok in zip(pairs, results) if ok]
                 copied += len(good)
                 handled += len(good)
                 finished += sum(j.size for j in good)
@@ -901,9 +1409,11 @@ class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
                         target, exists = dest.choose_target(job)
                         if exists:
                             skipped += 1
+                            placed.append((job, target))
                         elif dest.copy(job, target,
                                        lambda n, f: report(job.parts[-1], job.size, n), self.cancel):
                             copied += 1
+                            placed.append((job, target))
                         break
                     except (AdbError, OSError) as e:
                         connected = wait_for_phone(dest.serial)
@@ -941,7 +1451,7 @@ class App(TkinterDnD.Tk if TkinterDnD else tk.Tk):
 
     def close(self):
         if self.copying:
-            if not messagebox.askyesno("Phone Transfer", "A copy is still running. Stop it and quit?"):
+            if not messagebox.askyesno("Phone Transfer", "The phone is still busy. Stop and quit?"):
                 return
             self.cancel.set()
             deadline = time.time() + 3  # let the worker remove its partial file

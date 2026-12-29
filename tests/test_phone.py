@@ -1,6 +1,6 @@
 """Tests against a real phone, driving the real window. Skipped if none is connected.
 
-Each test works in its own new folder under Download and removes it afterwards.
+Each test works in its own new folders and removes them afterwards.
 """
 import os
 import shlex
@@ -17,6 +17,11 @@ try:
     SERIAL = next((s for s, state, _ in pt.find_devices() if state == "device"), None)
 except pt.AdbError:
     SERIAL = None
+
+
+def open_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def shell(cmd):
@@ -168,6 +173,182 @@ class Phone(unittest.TestCase):
         self.wait(lambda: "/s, " in self.app.status.get() and " left" in self.app.status.get())
         self.app.cancel_transfer()
         self.finish()
+
+    def delete(self, names, answer):
+        """Select the named rows, press Delete and answer the question; return its text."""
+        self.app.tree.selection_set([r for r, e in self.app.rows.items() if e.name in names])
+        with mock.patch.object(pt.messagebox, "askyesno", return_value=answer) as ask:
+            self.app.delete()
+            self.wait(lambda: ask.called)
+            if answer:
+                self.finish()
+            else:
+                self.wait(lambda: not self.app.copying)
+        self.assertEqual(ask.call_args[1]["default"], "no")
+        return ask.call_args[0][1]
+
+    def test_delete(self):
+        odd = "it's $HOME & `x` [a].txt"
+        shell("cd %s && mkdir -p dir/sub && echo 1 > dir/sub/.hidden && echo 2 > dir/b && echo 3 > keep.txt"
+              " && echo 4 > %s" % (self.remote, shlex.quote(odd)))
+        self.app.go(self.remote)
+        self.wait(lambda: len(self.app.rows) == 3)
+        before = sorted(self.phone_files())
+        question = self.delete(["dir", odd], False)
+        self.assertIn(odd, question)
+        self.assertIn("Total: 3 files (6 B), 1 selected folders.", question)
+        self.assertEqual(self.app.status.get(), "Nothing was deleted.")
+        self.assertEqual(sorted(self.phone_files()), before)
+        self.delete(["dir", odd], True)
+        self.assertEqual(self.app.note, "Done: 2 of 2 items deleted from the phone")
+        self.assertEqual(shell("ls -A " + self.remote).stdout.split(), ["keep.txt"])
+        self.assertEqual([e.name for e in self.app.rows.values()], ["keep.txt"])
+
+    def open(self, path):
+        self.app.go(path)
+        self.wait(lambda: self.app.path == path and not self.app.status.get().startswith("Loading"))
+
+    def move(self, names, dest):
+        self.app.tree.selection_set([r for r, e in self.app.rows.items() if e.name in names])
+        self.app.pick_up()
+        self.open(dest)
+        self.assertIn("press Move here", self.app.status.get())
+        self.app.move_here()
+        return self.finish()
+
+    def test_move(self):
+        odd = "it's $HOME & `x` [a].txt"
+        shell("cd %s && mkdir -p dir/empty to && echo 1 > dir/.hidden && echo 2 > %s && echo new > Clash.txt"
+              " && echo old > to/clash.txt" % (self.remote, shlex.quote(odd)))
+        self.open(self.remote)
+        self.assertEqual(self.move(["dir", odd, "Clash.txt"], self.remote + "/to"),
+                         "Done: 2 of 3 items moved to %s/to, 1 problems" % self.remote)
+        self.warned.assert_called_once()
+        self.assertEqual(shell("cd %s && cat Clash.txt to/clash.txt to/dir/.hidden to/%s && ls -d to/dir/empty"
+                               % (self.remote, shlex.quote(odd))).stdout.split(),
+                         ["new", "old", "1", "2", "to/dir/empty"])
+        self.assertEqual(sorted(shell("ls -A " + self.remote).stdout.split()), ["Clash.txt", "to"])
+        self.assertEqual(str(self.app.here_button["state"]), "disabled")
+
+    def test_move_into_itself_or_give_up(self):
+        shell("mkdir -p %s/dir/sub" % self.remote)
+        self.open(self.remote)
+        self.app.tree.selection_set(self.app.tree.get_children())
+        self.app.pick_up()
+        self.open(self.remote + "/dir/sub")
+        with mock.patch.object(pt.messagebox, "showerror") as error:
+            self.app.move_here()
+        self.assertIn("into itself", error.call_args[0][1])
+        self.assertFalse(self.app.copying)
+        self.app.forget_move()
+        self.assertEqual(self.app.moving, [])
+        self.assertEqual(shell("ls " + self.remote).stdout.split(), ["dir"])
+
+    def other_storage(self):
+        """A folder on another file system, standing in for an SD card."""
+        other = "/data/local/tmp/pt_test_" + uuid.uuid4().hex
+        self.assertEqual(shell("mkdir " + other).returncode, 0)
+        self.addCleanup(shell, "rm -r " + other)
+        patcher = mock.patch.object(pt, "can_delete", lambda path: path.startswith((self.remote, other)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return other
+
+    def test_move_to_another_storage(self):
+        other = self.other_storage()
+        shell("cd %s && mkdir -p 'my dir/empty' && echo 1 > 'my dir/a' && echo 2 > b.txt"
+              " && touch -d 2020-01-01T00:00:00 b.txt" % self.remote)
+        before = shell("stat -c %%Y %s/b.txt" % self.remote).stdout
+        self.open(self.remote)
+        self.assertEqual(self.move(["my dir", "b.txt"], other), "Done: 2 of 2 items moved to " + other)
+        self.assertEqual(shell("ls -A " + self.remote).stdout, "")
+        self.assertEqual(shell("cd %s && find . | sort" % other).stdout.splitlines(),
+                         [".", "./b.txt", "./my dir", "./my dir/a", "./my dir/empty"])
+        self.assertEqual(shell("stat -c %%Y %s/b.txt" % other).stdout, before)
+
+    def test_bad_copy_keeps_the_original(self):
+        other = self.other_storage()
+        shell("echo 1 > %s/a" % self.remote)
+        self.open(self.remote)
+        with mock.patch.object(pt, "adb_copy", return_value=(0, "")):  # claims success, copies nothing
+            self.assertIn("0 of 1 items moved", self.move(["a"], other))
+        self.assertEqual(shell("ls -A " + self.remote).stdout.split(), ["a"])
+        self.assertEqual(shell("ls -A " + other).stdout, "")
+
+    def test_cancel_move_to_another_storage(self):
+        other = self.other_storage()
+        shell("dd if=/dev/zero of=%s/big bs=1048576 count=1500" % self.remote)
+        self.open(self.remote)
+        self.app.tree.selection_set(self.app.tree.get_children())
+        self.app.pick_up()
+        self.open(other)
+        self.app.move_here()
+        self.wait(lambda: "MB copied" in self.app.status.get())
+        self.app.cancel_transfer()
+        self.assertEqual(self.finish(), "Cancelled: 0 of 1 items moved to " + other)
+        time.sleep(1)  # a cp that is still running would show up again
+        self.assertEqual(shell("ls -A " + other).stdout, "")
+        self.assertEqual(shell("pgrep -f '^cp -R.*%s'" % other).stdout, "")
+        self.assertEqual(shell("stat -c %%s %s/big" % self.remote).stdout.strip(), str(1500 << 20))
+
+    def test_new_folder(self):
+        for name, summary in (("it's $new папка", "Done: created the folder it's $new папка"),
+                              ("IT'S $new папка", "The folder was not created")):
+            with mock.patch.object(pt.simpledialog, "askstring", return_value=name):
+                self.app.new_folder()
+            self.assertEqual(self.finish(), summary)
+        self.assertEqual([(e.name, e.is_dir) for e in self.app.rows.values()], [("it's $new папка", True)])
+        with mock.patch.object(pt.simpledialog, "askstring", return_value="a/b"), \
+                mock.patch.object(pt.messagebox, "showerror") as error:
+            self.app.new_folder()
+        error.assert_called_once()
+        self.assertFalse(self.app.copying)
+
+    def move_from_pc(self, *paths, answer=True):
+        self.app.move_from_pc.set(True)
+        with mock.patch.object(pt.messagebox, "askyesno", return_value=answer) as ask:
+            self.app.send(list(paths))
+        self.assertEqual(ask.call_args[1]["default"], "no")
+        return self.finish() if answer else self.app.status.get()
+
+    def test_move_from_pc(self):
+        names = ["it's $HOME & `x`.txt", "под папка/снимка.txt", "one/a.jpg", "two/a.jpg", "empty.bin"]
+        for name in names:
+            self.make("src/top/" + name, b"" if name == "empty.bin" else os.urandom(3000))
+        large = self.make("src/large.bin", os.urandom(1 << 20) * 9)
+        top, source = os.path.join(self.dir, "src", "top"), os.path.join(self.dir, "src")
+        before = self.tree(source)
+        self.assertEqual(self.move_from_pc(top, large, answer=False), "Nothing was moved.")
+        self.assertEqual((self.tree(source), self.phone_files()), (before, []))
+        self.app.move_from_pc.set(False)
+        self.send(os.path.join(top, "one"))  # a copy that is already there does not stop the move
+        self.assertEqual(self.move_from_pc(top, large, os.path.join(top, "one")),
+                         "Done: 6 of 6 files moved to the phone")
+        self.assertEqual(os.listdir(source), [])
+        shell("rm -r %s/one" % self.remote)
+        self.open(self.remote)
+        self.fetch()
+        self.assertEqual(self.tree(self.back), before)
+
+    def test_move_from_pc_keeps_what_differs(self):
+        # Same size and date as the file on the phone, so it is not copied, but not the same file.
+        self.send(self.make("src/a.txt", b"old"))
+        path = self.make("src/a.txt", b"new")
+        self.assertEqual(self.move_from_pc(path), "Done: 0 of 1 files moved to the phone, 1 problems")
+        self.assertIn("not identical", self.warned.call_args[0][1])
+        self.assertEqual(open_bytes(path), b"new")
+
+    def test_cancel_move_from_pc(self):
+        small = self.make("src/small.txt", b"x")
+        large = self.make("src/large.bin", os.urandom(1 << 20) * 400)
+        self.app.move_from_pc.set(True)
+        with mock.patch.object(pt.messagebox, "askyesno", return_value=True):
+            self.app.send([small, large])
+        self.wait(lambda: self.app.bar["value"] > 0.02)
+        self.app.cancel_transfer()
+        self.assertEqual(self.finish(),
+                         "Cancelled: 1 copied to the phone; nothing was removed from this PC")
+        self.assertTrue(os.path.exists(small) and os.path.exists(large))
 
     def test_search(self):
         self.send(*[self.make("src/" + n, b"x") for n in ("Beach one.jpg", "beach two.jpg", "city.jpg")])
